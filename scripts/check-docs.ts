@@ -259,12 +259,35 @@ function parseMetadata(filePath: string, expectedType: DocumentType, raw: unknow
   }
 }
 
-function extractHeadings(body: string): Set<string> {
-  return new Set(body
-    .split(/\r?\n/)
-    .filter(line => line.startsWith('## '))
-    .map(line => line.slice(3).trim())
-    .filter(Boolean))
+function extractHeadings(body: string, documentType: DocumentType): Set<string> {
+  if (documentType !== 'detailed-design') {
+    return new Set(body
+      .split(/\r?\n/)
+      .filter(line => line.startsWith('## '))
+      .map(line => line.slice(3).trim())
+      .filter(Boolean))
+  }
+
+  const headings = new Set<string>()
+  let fence = ''
+  for (const line of body.split(/\r?\n/)) {
+    if (fence) {
+      const trimmed = line.trim()
+      if (trimmed.length >= fence.length && [...trimmed].every(char => char === fence[0])) {
+        fence = ''
+      }
+      continue
+    }
+    const opening = line.match(/^ {0,3}(`{3,}|~{3,})/)
+    if (opening) {
+      fence = opening[1]
+      continue
+    }
+    // 详细设计按两部分分组，基础章节可以位于下级标题；代码示例不计入章节。
+    const heading = line.match(/^#{2,6}[ \t](.*)$/)?.[1].trim()
+    if (heading) { headings.add(heading) }
+  }
+  return headings
 }
 
 async function loadDocuments(): Promise<DesignDocument[]> {
@@ -299,7 +322,7 @@ async function loadDocuments(): Promise<DesignDocument[]> {
       documents.push({
         absolutePath: resolve(filePath),
         body: frontMatter.body,
-        headings: extractHeadings(frontMatter.body),
+        headings: extractHeadings(frontMatter.body, metadata.document_type),
         metadata,
         relativePath: relative(workspaceRoot, filePath),
       })
@@ -494,7 +517,10 @@ function validateRequiredHeadings(documents: DesignDocument[], byId: Map<string,
 
     for (const required of requiredHeadings[document.metadata.document_type]) {
       if (!headings.has(required)) {
-        report(document.absolutePath, `缺少必需章节 \`## ${required}\``)
+        const expected = document.metadata.document_type === 'detailed-design'
+          ? `章节 \`${required}\`（二至六级标题）`
+          : `章节 \`## ${required}\``
+        report(document.absolutePath, `缺少必需${expected}`)
       }
     }
   }
