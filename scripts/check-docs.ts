@@ -1,656 +1,220 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, relative, resolve, sep } from 'node:path'
 import process from 'node:process'
 
-type DocumentType = 'overall-design' | 'detailed-design' | 'implementation'
-
-interface RelationRef {
-  id: string
-  path: string
-}
-
-interface DocumentMetadata {
+interface Plan { id: string, title: string, kind: 'planned' | 'idea' }
+interface CodeAssociation { covers: string[], section: string, sources: string[] }
+interface Metadata {
   schema_version: number
-  document_type: DocumentType
+  document_type: string
   id: string
   title: string
+  kind: 'root' | 'module' | 'leaf'
   status: string
-  relations: Record<string, RelationRef[]>
-  code_roots?: string[]
+  parent: { id: string, path: string } | null
+  realizes: string[]
+  plans: Plan[]
+  implementation: CodeAssociation[]
 }
+interface DesignNode { file: string, body: string, meta: Metadata }
+export interface DesignCheck { errors: string[], gaps: string[], index: string, nodes: number }
 
-interface DesignDocument {
-  absolutePath: string
-  relativePath: string
-  body: string
-  headings: Set<string>
-  metadata: DocumentMetadata
-}
-
-interface IndexEntry {
-  id: string
-  line: number
-  relationIds: string[]
-  status: string
-  targetPath: string
-  title: string
-}
-
-const workspaceRoot = resolve(import.meta.dir, '..')
-const docsRoot = resolve(workspaceRoot, 'docs')
-
-const layerDirectories: Record<DocumentType, string> = {
-  'detailed-design': resolve(docsRoot, 'detailed-design'),
-  'implementation': resolve(docsRoot, 'implementation'),
-  'overall-design': resolve(docsRoot, 'overall-design'),
-}
-
-const allowedStatuses: Record<DocumentType, Set<string>> = {
-  'detailed-design': new Set(['草案', '待确认', '已确认', '已废弃']),
-  'implementation': new Set(['草案', '可开发', '实施中', '已完成', '已废弃']),
-  'overall-design': new Set(['构想', '已规划', '已废弃']),
-}
-
-const idPatterns: Record<DocumentType, RegExp> = {
-  'detailed-design': /^[A-Z]{3}-\d{3}$/,
-  'implementation': /^IMP-[A-Z]{3,}-\d{3}[A-Z]?$/,
-  'overall-design': /^OD-\d{3}$/,
-}
-
-const requiredHeadings: Record<DocumentType, string[]> = {
-  'detailed-design': [
-    '用户目标',
-    '业务术语',
-    '业务角色与权限',
-    '前置条件',
-    '业务输入与输出',
-    '正常业务流程',
-    '业务规则与状态变化',
-    '架构与技术约束',
-    '模块职责与依赖',
-    '代码行为要求',
-    '业务边界',
-    '业务异常情况',
-    '范围取舍与非目标',
-    '明确禁止的业务行为',
-    '验收条件',
-  ],
-  'implementation': [
-    '目标与范围',
-    '详细设计逐项落实',
-    '技术约束与非目标',
-    '代码结构与模块落位',
-    '接口实现契约',
-    '数据实现',
-    '组件实现',
-    '控制流程',
-    '权限与安全',
-    '状态一致性、事务与并发',
-    '代码边界',
-    '技术异常处理',
-    '外部依赖',
-    '性能与资源限制',
-    '日志、监控与脱敏',
-    '迁移、兼容与回滚',
-    '验证方案',
-    '实施顺序',
-    '完成条件',
-  ],
-  'overall-design': ['目标', '产品边界', '模块与能力', '当前范围之外', '废弃说明'],
-}
-
-const forbiddenHeadings: Partial<Record<DocumentType, string[]>> = {
-  implementation: ['前置条件', '业务前置条件', '上游保证与实施前置条件'],
-}
-
-const ignoredDocumentNames = new Set(['INDEX.md', 'README.md', 'STANDARD.md', 'TEMPLATE.md'])
-const allowedRelationKeys = new Set([
-  'overall_design',
-  'detailed_design',
-  'implementation',
-  'implementation_parent',
-  'implementation_children',
-])
-const allowedMetadataKeys = new Set([
-  'code_roots',
-  'document_type',
-  'id',
-  'relations',
-  'schema_version',
-  'status',
-  'title',
-])
-
-const relationTargetType: Record<string, DocumentType> = {
-  detailed_design: 'detailed-design',
-  implementation: 'implementation',
-  implementation_children: 'implementation',
-  implementation_parent: 'implementation',
-  overall_design: 'overall-design',
-}
-
-const errors: string[] = []
-
-function report(filePath: string, message: string): void {
-  const shownPath = relative(workspaceRoot, filePath) || filePath
-  errors.push(`${shownPath}: ${message}`)
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
+function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
-
-function extractFrontMatter(filePath: string, text: string): { raw: unknown, body: string } | undefined {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text)
-  if (!match) {
-    report(filePath, '缺少位于文件开头的 YAML Front Matter')
-    return undefined
-  }
-
-  try {
-    return {
-      body: text.slice(match[0].length),
-      raw: Bun.YAML.parse(match[1]),
-    }
-  }
-  catch (error) {
-    report(filePath, `YAML Front Matter 无法解析：${error instanceof Error ? error.message : String(error)}`)
-    return undefined
-  }
+function strings(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string' && item.length > 0)
 }
-
-function parseRelations(filePath: string, value: unknown): Record<string, RelationRef[]> | undefined {
-  if (!isRecord(value)) {
-    report(filePath, '`relations` 必须是对象')
-    return undefined
-  }
-
-  const relations: Record<string, RelationRef[]> = {}
-  for (const [key, rawRefs] of Object.entries(value)) {
-    if (!allowedRelationKeys.has(key)) {
-      report(filePath, `存在不支持的关系类型：${key}`)
-      continue
-    }
-    if (!Array.isArray(rawRefs)) {
-      report(filePath, `关系 ${key} 必须是数组`)
-      continue
-    }
-
-    const refs: RelationRef[] = []
-    for (const [index, rawRef] of rawRefs.entries()) {
-      if (!isRecord(rawRef) || typeof rawRef.id !== 'string' || typeof rawRef.path !== 'string') {
-        report(filePath, `关系 ${key}[${index}] 必须包含字符串类型的 id 和 path`)
-        continue
-      }
-      refs.push({ id: rawRef.id, path: rawRef.path })
-    }
-    relations[key] = refs
-  }
-
-  return relations
-}
-
-function parseMetadata(filePath: string, expectedType: DocumentType, raw: unknown): DocumentMetadata | undefined {
-  if (!isRecord(raw)) {
-    report(filePath, 'Front Matter 必须是对象')
-    return undefined
-  }
-
-  let valid = true
-  for (const key of Object.keys(raw)) {
-    if (!allowedMetadataKeys.has(key)) {
-      report(filePath, `存在不支持的元数据字段：${key}`)
-      valid = false
-    }
-  }
-  if (raw.schema_version !== 1) {
-    report(filePath, '`schema_version` 必须为数字 1')
-    valid = false
-  }
-  if (raw.document_type !== expectedType) {
-    report(filePath, `\`document_type\` 必须为 \`${expectedType}\``)
-    valid = false
-  }
-  if (typeof raw.id !== 'string' || !idPatterns[expectedType].test(raw.id)) {
-    report(filePath, `\`id\` 不符合 ${expectedType} 的标识格式`)
-    valid = false
-  }
-  if (typeof raw.title !== 'string' || raw.title.trim() === '') {
-    report(filePath, '`title` 必须是非空字符串')
-    valid = false
-  }
-  if (typeof raw.status !== 'string' || !allowedStatuses[expectedType].has(raw.status)) {
-    report(filePath, `\`status\` 不是 ${expectedType} 允许的状态`)
-    valid = false
-  }
-
-  const relations = parseRelations(filePath, raw.relations)
-  if (!relations) {
-    valid = false
-  }
-
-  let codeRoots: string[] | undefined
-  if (raw.code_roots !== undefined) {
-    if (expectedType !== 'implementation') {
-      report(filePath, '只有实施文档可以声明 `code_roots`')
-      valid = false
-    }
-    else if (!Array.isArray(raw.code_roots) || raw.code_roots.some(item => typeof item !== 'string')) {
-      report(filePath, '`code_roots` 必须是字符串数组')
-      valid = false
-    }
-    else {
-      codeRoots = raw.code_roots as string[]
-    }
-  }
-
-  if (!valid || !relations) {
-    return undefined
-  }
-
-  return {
-    code_roots: codeRoots,
-    document_type: expectedType,
-    id: raw.id as string,
-    relations,
-    schema_version: 1,
-    status: raw.status as string,
-    title: (raw.title as string).trim(),
-  }
-}
-
-function extractHeadings(body: string, documentType: DocumentType): Set<string> {
-  if (documentType !== 'detailed-design') {
-    return new Set(body
-      .split(/\r?\n/)
-      .filter(line => line.startsWith('## '))
-      .map(line => line.slice(3).trim())
-      .filter(Boolean))
-  }
-
-  const headings = new Set<string>()
+function prose(body: string): string {
+  const lines: string[] = []
   let fence = ''
-  for (const line of body.split(/\r?\n/)) {
-    if (fence) {
-      const trimmed = line.trim()
-      if (trimmed.length >= fence.length && [...trimmed].every(char => char === fence[0])) {
-        fence = ''
-      }
-      continue
-    }
+  for (const line of body.split('\n')) {
     const opening = line.match(/^ {0,3}(`{3,}|~{3,})/)
-    if (opening) {
-      fence = opening[1]
+    if (fence) {
+      if (line.trim().length >= fence.length && [...line.trim()].every(char => char === fence[0])) { fence = '' }
+    }
+    else if (opening) { fence = opening[1] }
+    else { lines.push(line) }
+  }
+  return lines.join('\n')
+}
+export function anchors(body: string): Set<string> {
+  const result = new Set<string>()
+  const counts = new Map<string, number>()
+  for (const match of prose(body).matchAll(/^#{1,6}[ \t](.*)$/gm)) {
+    const slug = match[1].trim().toLowerCase().replace(/<[^>]*>/g, '').replace(/[^\p{L}\p{N}_\s-]/gu, '').replace(/\s/g, '-')
+    const count = counts.get(slug) ?? 0
+    counts.set(slug, count + 1)
+    result.add(count ? `${slug}-${count}` : slug)
+  }
+  for (const match of prose(body).matchAll(/<(?:a|span)\s+id=["']([^"']+)["']/g)) { result.add(match[1]) }
+  return result
+}
+function markdownFiles(directory: string): string[] {
+  if (!existsSync(directory)) { return [] }
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const file = resolve(directory, entry.name)
+    return entry.isDirectory() ? markdownFiles(file) : entry.name.endsWith('.md') ? [file] : []
+  })
+}
+function inside(root: string, file: string): boolean {
+  const path = relative(root, file)
+  return path !== '..' && !path.startsWith(`..${sep}`) && !path.startsWith(sep)
+}
+function metadata(value: unknown): value is Metadata {
+  if (!record(value)) { return false }
+  const allowed = ['schema_version', 'document_type', 'id', 'title', 'kind', 'status', 'parent', 'realizes', 'plans', 'implementation']
+  if (Object.keys(value).some(key => !allowed.includes(key))) { return false }
+  if (value.schema_version !== 2 || value.document_type !== 'design' || typeof value.id !== 'string' || !/^[A-Z][A-Z0-9-]*$/.test(value.id) || typeof value.title !== 'string' || Array.from(value.title.trim()).length < 2 || Array.from(value.title.trim()).length > 12) { return false }
+  if (!['root', 'module', 'leaf'].includes(String(value.kind)) || !['草案', '待确认', '已确认'].includes(String(value.status))) { return false }
+  if (value.parent !== null && (!record(value.parent) || typeof value.parent.id !== 'string' || typeof value.parent.path !== 'string')) { return false }
+  if (!strings(value.realizes) || !Array.isArray(value.plans) || !Array.isArray(value.implementation)) { return false }
+  if (!value.plans.every(plan => record(plan) && typeof plan.id === 'string' && /^[A-Z][A-Z0-9-]*$/.test(plan.id) && typeof plan.title === 'string' && plan.title.trim() && ['planned', 'idea'].includes(String(plan.kind)))) { return false }
+  return value.implementation.every(item => record(item) && strings(item.covers) && item.covers.length > 0 && typeof item.section === 'string' && item.section.startsWith('#') && strings(item.sources) && item.sources.length > 0)
+}
+
+export function checkDesignRepository(repository: string): DesignCheck {
+  const root = resolve(repository)
+  const directory = resolve(root, 'docs/design')
+  const errors: string[] = []
+  const gaps: string[] = []
+  const nodes: DesignNode[] = []
+  const ignored = new Set(['STANDARD.md', 'TEMPLATE.md', 'INDEX.md', 'REVIEW.md'])
+  for (const file of markdownFiles(directory).filter(file => !ignored.has(file.split(sep).at(-1)!))) {
+    const source = readFileSync(file, 'utf8')
+    const match = source.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/)
+    if (!match) {
+      errors.push(`${relative(root, file)}: 缺少节点元数据`)
       continue
     }
-    // 详细设计按两部分分组，基础章节可以位于下级标题；代码示例不计入章节。
-    const heading = line.match(/^#{2,6}[ \t](.*)$/)?.[1].trim()
-    if (heading) { headings.add(heading) }
-  }
-  return headings
-}
-
-async function loadDocuments(): Promise<DesignDocument[]> {
-  const documents: DesignDocument[] = []
-  const glob = new Bun.Glob('**/*.md')
-
-  for (const [expectedType, directory] of Object.entries(layerDirectories) as [DocumentType, string][]) {
-    for await (const filePath of glob.scan({ absolute: true, cwd: directory, onlyFiles: true })) {
-      const fileName = filePath.slice(filePath.lastIndexOf(sep) + 1)
-      if (ignoredDocumentNames.has(fileName)) {
+    try {
+      const value: unknown = Bun.YAML.parse(match[1])
+      if (!metadata(value)) {
+        errors.push(`${relative(root, file)}: 元数据格式、字段或状态无效`)
         continue
       }
-
-      const text = await Bun.file(filePath).text()
-      const frontMatter = extractFrontMatter(filePath, text)
-      if (!frontMatter) {
-        continue
-      }
-
-      const metadata = parseMetadata(filePath, expectedType, frontMatter.raw)
-      if (!metadata) {
-        continue
-      }
-
-      const expectedHeading = `${metadata.id} ${metadata.title}`
-      const headingLine = frontMatter.body.split(/\r?\n/).find(line => line.startsWith('# '))
-      const actualHeading = headingLine?.slice(2).trim()
-      if (actualHeading !== expectedHeading) {
-        report(filePath, `一级标题必须为 \`# ${expectedHeading}\``)
-      }
-
-      documents.push({
-        absolutePath: resolve(filePath),
-        body: frontMatter.body,
-        headings: extractHeadings(frontMatter.body, metadata.document_type),
-        metadata,
-        relativePath: relative(workspaceRoot, filePath),
-      })
+      nodes.push({ body: match[2], file, meta: value })
     }
+    catch (error) { errors.push(`${relative(root, file)}: YAML 解析失败 ${String(error)}`) }
   }
-
-  return documents
-}
-
-function validateUniqueIds(documents: DesignDocument[]): Map<string, DesignDocument> {
-  const byId = new Map<string, DesignDocument>()
-  for (const document of documents) {
-    const existing = byId.get(document.metadata.id)
-    if (existing) {
-      report(document.absolutePath, `标识 ${document.metadata.id} 与 ${existing.relativePath} 重复`)
-      continue
+  const byId = new Map<string, DesignNode>()
+  const byFile = new Map<string, DesignNode>()
+  for (const node of nodes) {
+    if (byId.has(node.meta.id)) { errors.push(`${node.meta.id}: 节点标识重复`) }
+    byId.set(node.meta.id, node)
+    byFile.set(node.file, node)
+  }
+  const roots = nodes.filter(node => node.meta.kind === 'root')
+  if (roots.length !== 1) { errors.push(`设计树需要且只能有一个根节点，实际 ${roots.length}`) }
+  const children = new Map<string, DesignNode[]>()
+  for (const node of nodes) {
+    const { body, meta } = node
+    const nameLength = Array.from(node.file.split(sep).at(-1)!.replace(/\.md$/, '')).length
+    if (nameLength < 2 || nameLength > 12) { errors.push(`${meta.id}: 文档名必须为2～12个字，推荐4～8个字`) }
+    if (!prose(body).split('\n').includes(`# ${meta.title}`)) { errors.push(`${meta.id}: 一级标题与元数据不一致`) }
+    if (new Set(meta.realizes).size !== meta.realizes.length) { errors.push(`${meta.id}: 承接引用重复`) }
+    if (new Set(meta.plans.map(plan => plan.id)).size !== meta.plans.length) { errors.push(`${meta.id}: 任务标识重复`) }
+    if (meta.kind === 'root') {
+      if (dirname(node.file) !== directory) { errors.push(`${meta.id}: 根文档必须直接位于设计目录`) }
+      if (meta.parent !== null || meta.realizes.length || meta.implementation.length) { errors.push(`${meta.id}: 根节点只有设想与规划，不得有父级、承接或实现证据`) }
     }
-    byId.set(document.metadata.id, document)
-  }
-  return byId
-}
-
-function isInsideDocs(targetPath: string): boolean {
-  const pathFromDocs = relative(docsRoot, targetPath)
-  return pathFromDocs !== '..' && !pathFromDocs.startsWith(`..${sep}`) && !pathFromDocs.startsWith(sep)
-}
-
-function inverseRelationKey(sourceType: DocumentType, relationType: string): string | undefined {
-  if (sourceType === 'overall-design' && relationType === 'detailed_design') {
-    return 'overall_design'
-  }
-  if (sourceType === 'detailed-design' && relationType === 'overall_design') {
-    return 'detailed_design'
-  }
-  if (sourceType === 'detailed-design' && relationType === 'implementation') {
-    return 'detailed_design'
-  }
-  if (sourceType === 'implementation' && relationType === 'detailed_design') {
-    return 'implementation'
-  }
-  if (relationType === 'implementation_parent') {
-    return 'implementation_children'
-  }
-  if (relationType === 'implementation_children') {
-    return 'implementation_parent'
-  }
-  return undefined
-}
-
-async function validateRelations(documents: DesignDocument[], byId: Map<string, DesignDocument>): Promise<void> {
-  const byPath = new Map(documents.map(document => [document.absolutePath, document]))
-
-  for (const document of documents) {
-    for (const [relationType, refs] of Object.entries(document.metadata.relations)) {
-      const seen = new Set<string>()
-      for (const ref of refs) {
-        if (seen.has(ref.id)) {
-          report(document.absolutePath, `关系 \`${relationType}\` 重复引用 ${ref.id}`)
-          continue
-        }
-        seen.add(ref.id)
-
-        const targetPath = resolve(dirname(document.absolutePath), ref.path)
-        if (!isInsideDocs(targetPath)) {
-          report(document.absolutePath, `关系 ${ref.id} 的路径超出 docs 目录：${ref.path}`)
-          continue
-        }
-        if (!(await Bun.file(targetPath).exists())) {
-          report(document.absolutePath, `关系 ${ref.id} 指向不存在的文件：${ref.path}`)
-          continue
-        }
-
-        const targetByPath = byPath.get(targetPath)
-        const targetById = byId.get(ref.id)
-        if (!targetByPath) {
-          report(document.absolutePath, `关系 ${ref.id} 的目标没有有效元数据：${ref.path}`)
-          continue
-        }
-        if (targetByPath.metadata.id !== ref.id) {
-          report(document.absolutePath, `关系路径 ${ref.path} 实际指向 ${targetByPath.metadata.id}，不是 ${ref.id}`)
-        }
-        if (targetById?.absolutePath !== targetPath) {
-          report(document.absolutePath, `关系 ${ref.id} 的 path 与该标识实际文件不一致`)
-        }
-
-        const expectedTargetType = relationTargetType[relationType]
-        if (targetByPath.metadata.document_type !== expectedTargetType) {
-          report(document.absolutePath, `关系 \`${relationType}\` 不能指向 ${targetByPath.metadata.document_type}`)
-        }
-
-        const inverseKey = inverseRelationKey(document.metadata.document_type, relationType)
-        if (!inverseKey) {
-          report(document.absolutePath, `关系 ${relationType} 不适用于 ${document.metadata.document_type}`)
-          continue
-        }
-        const inverseRefs = targetByPath.metadata.relations[inverseKey] ?? []
-        if (!inverseRefs.some(inverse => inverse.id === document.metadata.id
-          && resolve(dirname(targetByPath.absolutePath), inverse.path) === document.absolutePath)) {
-          report(document.absolutePath, `关系 ${relationType} -> ${ref.id} 缺少对称的 \`${inverseKey}\` 关系`)
-        }
-      }
-    }
-  }
-}
-
-function relationCount(document: DesignDocument, key: string): number {
-  return document.metadata.relations[key]?.length ?? 0
-}
-
-function validateRelationshipShape(documents: DesignDocument[], byId: Map<string, DesignDocument>): void {
-  for (const document of documents) {
-    const { document_type: type, relations, status } = document.metadata
-    const relationKeys = Object.keys(relations)
-
-    if (type === 'overall-design') {
-      if (relationKeys.some(key => key !== 'detailed_design')) {
-        report(document.absolutePath, '总体设计只能声明 `detailed_design` 关系')
-      }
-      if (status === '已规划' && relationCount(document, 'detailed_design') === 0) {
-        report(document.absolutePath, '状态为 `已规划` 的总体设计必须关联至少一个详细设计')
-      }
-    }
-
-    if (type === 'detailed-design') {
-      if (relationKeys.some(key => key !== 'overall_design' && key !== 'implementation')) {
-        report(document.absolutePath, '详细设计只能声明 `overall_design` 和 `implementation` 关系')
-      }
-      if (status !== '已废弃' && relationCount(document, 'overall_design') !== 1) {
-        report(document.absolutePath, '有效详细设计必须关联且只关联一个总体设计')
-      }
-    }
-
-    if (type === 'implementation') {
-      const isChild = relationCount(document, 'implementation_parent') > 0
-      if (isChild) {
-        if (relationCount(document, 'implementation_parent') !== 1 || relationKeys.some(key => key !== 'implementation_parent')) {
-          report(document.absolutePath, '子实施文档必须且只能声明一个 `implementation_parent` 关系')
-        }
-        const parentId = relations.implementation_parent?.[0]?.id
-        const parent = parentId ? byId.get(parentId) : undefined
-        if (parent && parent.metadata.status !== status) {
-          report(document.absolutePath, `子实施文档状态必须与主文档 ${parentId} 一致`)
-        }
-      }
+    else if (!meta.parent) { errors.push(`${meta.id}: 非根节点缺少父级`) }
+    else {
+      const parent = byId.get(meta.parent.id)
+      const target = resolve(dirname(node.file), meta.parent.path)
+      if (!inside(directory, target) || !parent || byFile.get(target) !== parent) { errors.push(`${meta.id}: 父级 ID 与路径不匹配`) }
       else {
-        if (relationKeys.some(key => key !== 'detailed_design' && key !== 'implementation_children')) {
-          report(document.absolutePath, '主实施文档只能声明详细设计和子实施文档关系')
-        }
-        if (status !== '已废弃' && relationCount(document, 'detailed_design') === 0) {
-          report(document.absolutePath, '有效主实施文档必须关联至少一个详细设计')
-        }
-        if (status === '可开发' || status === '实施中' || status === '已完成') {
-          for (const ref of relations.detailed_design ?? []) {
-            const detail = byId.get(ref.id)
-            if (detail && detail.metadata.status !== '已确认') {
-              report(document.absolutePath, `关联详细设计 ${ref.id} 必须为 \`已确认\`，当前为 \`${detail.metadata.status}\``)
-            }
-          }
-        }
+        if (dirname(node.file) !== parent.file.replace(/\.md$/, '')) { errors.push(`${meta.id}: 目录必须位于父文档的同名子目录，保持物理树与逻辑树一致`) }
+        children.set(parent.meta.id, [...children.get(parent.meta.id) ?? [], node])
+        if (parent.meta.kind === 'leaf') { errors.push(`${meta.id}: 叶节点不能有子级`) }
+      }
+      if (!meta.realizes.length) { errors.push(`${meta.id}: 未承接任何父级正式任务`) }
+      for (const ref of meta.realizes) {
+        const plan = parent?.meta.plans.find(plan => `${parent.meta.id}/${plan.id}` === ref)
+        if (!plan || plan.kind !== 'planned') { errors.push(`${meta.id}: 承接必须指向直接父级的正式规划 ${ref}`) }
       }
     }
-  }
-}
-
-function validateRequiredHeadings(documents: DesignDocument[], byId: Map<string, DesignDocument>): void {
-  for (const document of documents) {
-    for (const forbidden of forbiddenHeadings[document.metadata.document_type] ?? []) {
-      if (document.headings.has(forbidden)) {
-        report(document.absolutePath, `不得包含章节 \`## ${forbidden}\``)
+    if (meta.kind === 'leaf' && meta.plans.length) { errors.push(`${meta.id}: 叶节点不得新增架构或待分解规划`) }
+    if (meta.kind === 'module' && meta.implementation.length) { errors.push(`${meta.id}: 中间节点的实现关联必须归属叶子节点`) }
+    if (meta.kind === 'module' && meta.realizes.length && !meta.plans.some(plan => plan.kind === 'planned')) { gaps.push(`${meta.id}: 承接了任务，但没有继续分配的正式任务`) }
+    for (const item of meta.implementation) {
+      if (!anchors(body).has(decodeURIComponent(item.section.slice(1)))) { errors.push(`${meta.id}: 实现关联锚点不存在 ${item.section}`) }
+      for (const path of item.sources) {
+        const target = resolve(root, path)
+        if (!inside(root, target) || !existsSync(target) || !statSync(target).isFile()) { errors.push(`${meta.id}: 实现源文件不存在或越界 ${path}`) }
+      }
+      for (const ref of item.covers) {
+        if (!meta.realizes.includes(ref)) { errors.push(`${meta.id}: 实现关联越出本叶承接范围 ${ref}`) }
       }
     }
-
-    if (document.metadata.document_type === 'implementation'
-      && relationCount(document, 'implementation_parent') > 0) {
-      if (document.headings.size === 0) {
-        report(document.absolutePath, '子实施文档至少需要一个二级章节')
-      }
-      continue
-    }
-
-    const headings = new Set(document.headings)
-    if (document.metadata.document_type === 'implementation') {
-      for (const childRef of document.metadata.relations.implementation_children ?? []) {
-        const child = byId.get(childRef.id)
-        if (child) {
-          for (const heading of child.headings) {
-            headings.add(heading)
-          }
-        }
-      }
-    }
-
-    for (const required of requiredHeadings[document.metadata.document_type]) {
-      if (!headings.has(required)) {
-        const expected = document.metadata.document_type === 'detailed-design'
-          ? `章节 \`${required}\`（二至六级标题）`
-          : `章节 \`## ${required}\``
-        report(document.absolutePath, `缺少必需${expected}`)
-      }
-    }
-  }
-}
-
-async function parseIndex(type: DocumentType): Promise<IndexEntry[]> {
-  const indexPath = resolve(layerDirectories[type], 'INDEX.md')
-  const text = await Bun.file(indexPath).text()
-  const entries: IndexEntry[] = []
-
-  for (const [zeroBasedLine, line] of text.split(/\r?\n/).entries()) {
-    if (!line.startsWith('|')) {
-      continue
-    }
-    const cells = line.split('|').slice(1, -1).map(cell => cell.trim())
-    if (cells.length < 3 || !idPatterns[type].test(cells[0])) {
-      continue
-    }
-    const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(cells[1])
-    if (!link) {
-      report(indexPath, `第 ${zeroBasedLine + 1} 行的文档链接格式无效`)
-      continue
-    }
-    entries.push({
-      id: cells[0],
-      line: zeroBasedLine + 1,
-      relationIds: Array.from(
-        (cells[type === 'detailed-design' ? 4 : 3] ?? '').matchAll(/(?:IMP-)?[A-Z]{3,}-\d{3}[A-Z]?/g),
-        match => match[0],
-      ),
-      status: cells[2],
-      targetPath: resolve(dirname(indexPath), link[2]),
-      title: link[1],
-    })
-  }
-
-  return entries
-}
-
-async function validateIndexes(documents: DesignDocument[]): Promise<void> {
-  const indexedPaths = new Set<string>()
-
-  for (const type of Object.keys(layerDirectories) as DocumentType[]) {
-    const indexPath = resolve(layerDirectories[type], 'INDEX.md')
-    const entries = await parseIndex(type)
-    const ids = new Set<string>()
-
-    for (const entry of entries) {
-      if (ids.has(entry.id)) {
-        report(indexPath, `第 ${entry.line} 行重复登记 ${entry.id}`)
-      }
-      ids.add(entry.id)
-      indexedPaths.add(entry.targetPath)
-
-      const document = documents.find(candidate => candidate.absolutePath === entry.targetPath)
-      if (!document) {
-        report(indexPath, `第 ${entry.line} 行的 ${entry.id} 未指向具有有效元数据的正式文档`)
+    // 代码关联只用于追溯，叶子没有代码关联不构成设计结构缺口。
+    // 代码块中的示例链接和标题不是正文引用或实现证据。
+    for (const match of prose(body).matchAll(/\]\(([^)\s]+)\)/g)) {
+      const link = match[1]
+      if (/^(?:[a-z][\w+.-]*:|\/)/i.test(link)) { continue }
+      let path: string
+      let fragment: string
+      try { [path, fragment = ''] = link.split('#').map(part => decodeURIComponent(part)) }
+      catch {
+        errors.push(`${meta.id}: 无效链接编码 ${link}`)
         continue
       }
-      if (document.metadata.id !== entry.id) {
-        report(indexPath, `第 ${entry.line} 行标识为 ${entry.id}，目标文档标识为 ${document.metadata.id}`)
-      }
-      if (document.metadata.title !== entry.title) {
-        report(indexPath, `第 ${entry.line} 行标题与 ${entry.id} 元数据不一致`)
-      }
-      if (document.metadata.status !== entry.status) {
-        report(indexPath, `第 ${entry.line} 行状态与 ${entry.id} 元数据不一致`)
-      }
-
-      const relationKey = type === 'overall-design'
-        ? 'detailed_design'
-        : type === 'detailed-design'
-          ? 'implementation'
-          : 'detailed_design'
-      const expectedRelationIds = (document.metadata.relations[relationKey] ?? []).map(ref => ref.id).sort()
-      const actualRelationIds = [...new Set(entry.relationIds)].sort()
-      if (expectedRelationIds.join('\0') !== actualRelationIds.join('\0')) {
-        report(indexPath, `第 ${entry.line} 行关系标识与 ${entry.id} 元数据的 \`${relationKey}\` 不一致`)
-      }
-    }
-  }
-
-  for (const document of documents) {
-    const isImplementationChild = document.metadata.document_type === 'implementation'
-      && relationCount(document, 'implementation_parent') > 0
-    if (!isImplementationChild && !indexedPaths.has(document.absolutePath)) {
-      report(document.absolutePath, '正式文档未登记到对应 INDEX.md')
-    }
-    if (isImplementationChild && indexedPaths.has(document.absolutePath)) {
-      report(document.absolutePath, '子实施文档不应直接登记到 INDEX.md')
-    }
-  }
-}
-
-async function validateCodeRoots(documents: DesignDocument[]): Promise<void> {
-  for (const document of documents) {
-    for (const codeRoot of document.metadata.code_roots ?? []) {
-      const targetPath = resolve(workspaceRoot, codeRoot)
-      const pathFromWorkspace = relative(workspaceRoot, targetPath)
-      if (pathFromWorkspace === '..' || pathFromWorkspace.startsWith(`..${sep}`) || pathFromWorkspace.startsWith(sep)) {
-        report(document.absolutePath, `code_roots 路径超出工作区：${codeRoot}`)
+      const target = path ? resolve(dirname(node.file), path.split('?')[0]) : node.file
+      if (!existsSync(target)) {
+        errors.push(`${meta.id}: 链接目标不存在 ${link}`)
         continue
       }
-      if (!existsSync(targetPath)) {
-        report(document.absolutePath, `code_roots 路径不存在：${codeRoot}`)
+      if (fragment && target.endsWith('.md') && !anchors(readFileSync(target, 'utf8')).has(fragment)) { errors.push(`${meta.id}: Markdown 锚点不存在 ${link}`) }
+      if (fragment && !target.endsWith('.md') && /^L\d+(?:-L\d+)?$/.test(fragment)) {
+        const [first, last = first] = fragment.slice(1).split('-L').map(Number)
+        const source = readFileSync(target, 'utf8')
+        const length = source ? source.split('\n').length - Number(source.endsWith('\n')) : 0
+        if (first < 1 || last < first || last > length) { errors.push(`${meta.id}: 源码行号越界 ${link}`) }
       }
     }
   }
-}
-
-async function main(): Promise<void> {
-  const documents = await loadDocuments()
-  const byId = validateUniqueIds(documents)
-
-  await validateRelations(documents, byId)
-  validateRelationshipShape(documents, byId)
-  validateRequiredHeadings(documents, byId)
-  await validateIndexes(documents)
-  await validateCodeRoots(documents)
-
-  if (errors.length > 0) {
-    console.error(`文档合规检查失败，共 ${errors.length} 个问题：`)
-    for (const error of errors.sort()) {
-      console.error(`- ${error}`)
+  for (const node of nodes) {
+    const visited = new Set<string>()
+    let current: DesignNode | undefined = node
+    while (current) {
+      if (visited.has(current.meta.id)) {
+        errors.push(`${node.meta.id}: 父关系成环`)
+        break
+      }
+      visited.add(current.meta.id)
+      current = current.meta.parent ? byId.get(current.meta.parent.id) : undefined
     }
-    process.exitCode = 1
-    return
+    for (const plan of node.meta.plans.filter(plan => plan.kind === 'planned')) {
+      const ref = `${node.meta.id}/${plan.id}`
+      const delegated = (children.get(node.meta.id) ?? []).some(child => child.meta.realizes.includes(ref))
+      if (!delegated) { gaps.push(`${ref}: 没有直接子节点承接`) }
+    }
   }
-
-  console.info(`文档合规检查通过，共检查 ${documents.length} 份正式设计文档。`)
+  const lines = ['# 设计树导航', '', '由 `bun scripts/check-docs.ts --write-index` 生成。状态表示本节点设计确认情况，任务分配结构不代表设计已闭合、代码已实现或验证通过。', '']
+  const emitted = new Set<string>()
+  const walk = (node: DesignNode, depth: number) => {
+    if (emitted.has(node.meta.id)) { return }
+    emitted.add(node.meta.id)
+    lines.push(`${'  '.repeat(depth)}- [${node.meta.title}](./${relative(directory, node.file).split(sep).join('/')}) · ${node.meta.kind} · ${node.meta.status}`)
+    for (const child of [...children.get(node.meta.id) ?? []].sort((a, b) => a.meta.id.localeCompare(b.meta.id))) { walk(child, depth + 1) }
+  }
+  for (const node of roots) { walk(node, 0) }
+  for (const node of nodes.filter(node => !emitted.has(node.meta.id))) { walk(node, 0) }
+  const planned = nodes.flatMap(node => node.meta.plans).filter(plan => plan.kind === 'planned').length
+  const ideas = nodes.flatMap(node => node.meta.plans).filter(plan => plan.kind === 'idea').length
+  lines.push('', `节点 ${nodes.length}，正式任务 ${planned}，设想 ${ideas}，任务分配缺口 ${gaps.length}。`, '', '设计闭合与实际实现、验证结果分别评审。逐级复核行为、契约、组合及时序，见 [治理评审](./REVIEW.md)。', '')
+  if (gaps.length) { lines.push('## 结构缺口', '', ...gaps.map(gap => `- ${gap}`), '') }
+  return { errors, gaps, index: lines.join('\n'), nodes: nodes.length }
 }
 
-await main()
+if (import.meta.main) {
+  const root = resolve(import.meta.dir, '..')
+  const result = checkDesignRepository(root)
+  const index = resolve(root, 'docs/design/INDEX.md')
+  if (Bun.argv.includes('--write-index') && !result.errors.length) { writeFileSync(index, result.index) }
+  else if (!existsSync(index) || readFileSync(index, 'utf8') !== result.index) { result.errors.push('设计导航未同步，运行 bun scripts/check-docs.ts --write-index') }
+  for (const error of result.errors) { console.error(error) }
+  for (const gap of result.gaps) { console.warn(`结构缺口：${gap}`) }
+  if (result.errors.length || (Bun.argv.includes('--coverage') && result.gaps.length)) { process.exitCode = 1 }
+  else { console.info(`设计树结构检查通过：${result.nodes} 个节点，${result.gaps.length} 项结构缺口。设计完整性须自底向上评审，代码关联可选，实现与验证另行判断。`) }
+}

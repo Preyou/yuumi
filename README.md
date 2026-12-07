@@ -66,5 +66,4 @@ bun run build
 
 后端接口变化且服务端配置齐备时，运行 `bun run generate:web` 导出 OpenAPI 并生成前端类型。只使用随模板提供的 OpenAPI 快照时，运行 `bun run --cwd packages/web generate`。
 
-- [设计](./docs/detailed-design/INDEX.md)
-- [实施](./docs/implementation/INDEX.md)
+- [设计树](./docs/design/INDEX.md)
